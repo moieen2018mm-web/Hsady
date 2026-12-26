@@ -18,11 +18,8 @@ PROCESSED_PATH = os.path.join(STATE_DIR, "processed_links.txt")
 TARGET_CHANNEL = "hasadalyoum"
 START_AFTER_POST_ID = 33778
 SCHEDULE_PATH = os.path.join(STATE_DIR, "schedule.json")
-TOTAL_PASSES = 2
-PASS_GAP = 60 * 60
-MAX_PER_RUN = 18
+MAX_LINKS_PER_RUN = 6  # 6 links x 3 accounts = 18 requests
 MAX_AGE = 3 * 60 * 60  # older news is dropped from the queue
-EARLY_TOLERANCE = 5 * 60  # cron never fires at the exact same second
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
@@ -158,10 +155,9 @@ def main():
     schedule = load_schedule()
     try:
         for link in pull_once():
-            schedule.setdefault(link, {"done": 0, "next": 0, "added": int(time.time())})
-        save_schedule(schedule)
+            schedule.setdefault(link, {"done": 0, "added": int(time.time())})
     except Exception as error:
-        # Already scheduled passes still run when Telegram is unreachable.
+        # Queued links still run when Telegram is unreachable.
         log(f"❌ تعذر سحب الروابط الجديدة ({type(error).__name__}: {error})")
         result = 1
 
@@ -172,13 +168,10 @@ def main():
     if expired:
         log(f"🗑️ أُسقط من الطابور {len(expired)} روابط قديمة.")
     save_schedule(schedule)
-    # First passes of new posts come before repeats; newest first.
-    due = sorted(
-        (link for link, item in schedule.items() if item["next"] <= now + EARLY_TOLERANCE),
-        key=lambda link: (schedule[link]["done"], -post_id(link)),
-    )[:MAX_PER_RUN]
-    if not due:
-        log("💤 لا توجد روابط مستحقة الآن.")
+
+    batch = sorted(schedule, key=post_id, reverse=True)[:MAX_LINKS_PER_RUN]
+    if not batch:
+        log("💤 لا توجد روابط للتنفيذ.")
         return result
 
     try:
@@ -187,43 +180,52 @@ def main():
         log(f"❌ تحقق من أسرار الحسابات: {error}")
         return 1
 
-    # Each pass of a link uses a different account.
-    groups = {}
-    for link in due:
-        index = (post_id(link) + schedule[link]["done"]) % len(accounts)
-        groups.setdefault(index, []).append(link)
-
-    for index, links in sorted(groups.items()):
-        number, username, password = accounts[index]
-        log(f"🚀 تشغيل Hasad | القناة: @{TARGET_CHANNEL} | الحساب رقم {number} | {len(links)} روابط")
-        try:
-            with BrowserSender(username, password) as sender:
-                for link in links:
-                    item = schedule[link]
-                    turn = item["done"] + 1
-                    # Recorded before sending: a pass is never paid for twice.
-                    item["done"] = turn
-                    item["next"] = int(time.time()) + PASS_GAP
-                    if turn >= TOTAL_PASSES:
-                        del schedule[link]
-                    save_schedule(schedule)
-                    log(f"معالجة {link} | المرة {turn} من {TOTAL_PASSES}")
+    senders = {}  # account number -> open session
+    stopped = set()
+    try:
+        # One link goes through accounts 1, 2, 3 before the next link starts.
+        for link in batch:
+            item = schedule[link]
+            used = item.setdefault("accounts", list(range(1, item["done"] + 1)))
+            for number, username, password in accounts:
+                if number in used or number in stopped:
+                    continue
+                if number not in senders:
                     try:
-                        status = sender(link)
+                        session = BrowserSender(username, password)
+                        senders[number] = (session, session.__enter__())
                     except Exception as error:
-                        log(f"⚠️ تعذر تنفيذ الرابط ({type(error).__name__}: {error})")
-                        status = "fail"
-                    if status == "ok":
-                        log("✅ نجح الرابط.")
+                        log(f"⚠️ تعذر تشغيل الحساب رقم {number} ({type(error).__name__}: {error})")
+                        stopped.add(number)
+                        result = 1
                         continue
-                    result = 1
-                    if status == "fatal":
-                        log("⏹️ توقف هذا الحساب: تحقق من بيانات الدخول أو الرصيد.")
-                        break
+                # Recorded before sending: a request is never paid for twice.
+                used.append(number)
+                item["done"] = len(used)
+                if len(used) >= len(accounts):
+                    del schedule[link]
+                save_schedule(schedule)
+                log(f"معالجة {link} | الحساب رقم {number}")
+                try:
+                    status = senders[number][1](link)
+                except Exception as error:
+                    log(f"⚠️ تعذر تنفيذ الرابط ({type(error).__name__}: {error})")
+                    status = "fail"
+                if status == "ok":
+                    log("✅ نجح الرابط.")
+                    continue
+                result = 1
+                if status == "fatal":
+                    log(f"⏹️ توقف الحساب رقم {number}: تحقق من بيانات الدخول أو الرصيد.")
+                    stopped.add(number)
+                else:
                     log("⚠️ لم ينجح الطلب عبر الموقع.")
-        except Exception as error:
-            log(f"⚠️ تعذر تشغيل الحساب رقم {number} ({type(error).__name__}: {error})")
-            result = 1
+    finally:
+        for session, _ in senders.values():
+            try:
+                session.__exit__(None, None, None)
+            except Exception as error:
+                log(f"⚠️ تعذر إغلاق المتصفح ({type(error).__name__})")
     return result
 
 
